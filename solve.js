@@ -15,14 +15,25 @@
 //   across cases) so every comparison in the search is an integer equality.
 //   The bare split parts are interned directly — no line string is ever
 //   built by concatenation — and a line that ends its text without "\n"
-//   gets its ids from a second Map offset by 2**30, so it can never
-//   collide with a line that has the newline.
+//   shares the same Map but gets its id offset by 2**30, so it can never
+//   collide with a line that has the newline (normal ids stay < 2**30).
 // - The search keeps flat V-vectors, one per d, and backtracks once at the
 //   end instead of allocating a linked path object per step. V stores x+1
 //   (0 means "no path"), so fresh vectors need no fill; the previous
 //   diagonal's value rolls into the next k, so each step reads one V cell;
 //   the trimmed arrays are padded with sentinel ids (-1, -2) that match
 //   nothing, so the snake loop needs no bounds checks.
+// - Each step picks its candidate speculatively (the raw post-move x of
+//   each diagonal, deletion winning ties) and checks the end-bound of only
+//   the chosen candidate, falling back to the other one when the chosen
+//   one moved past its text's end; end-bound failures are rare, so the
+//   common path pays two zero-checks and one bound check instead of two
+//   full validity computations. A dead diagonal leaves its V slot 0
+//   (an `xs >= 0` guard, never `continue`, so the k-loop can be unrolled).
+// - The k-loop is unrolled x2 (one iteration handles diagonals k and
+//   k + 2, the `carried` chain threading dn(k) into up(k+2)), and the
+//   termination check runs once per d (only diagonal targetK at x == N can
+//   end the search) instead of once per k.
 // - Prefix/suffix trimming runs on the ids; the patch is rendered from the
 //   recovered runs as an array of pieces joined once.
 
@@ -43,7 +54,7 @@ const TAIL_ID = 1 << 30;
  * lines are parts[0 .. last-1] (each with a newline) plus parts[last] when
  * it is not empty (a line without one). Returns the ids and the count.
  */
-function internParts(parts, map, tailMap, state) {
+function internParts(parts, map, state) {
   const last = parts.length - 1;
   const count = last + (parts[last] === '' ? 0 : 1);
   const ids = new Int32Array(count);
@@ -57,11 +68,14 @@ function internParts(parts, map, tailMap, state) {
     ids[i] = id;
   }
   if (parts[last] !== '') {
+    // The tail line shares the map: its part string is the same key a
+    // newline-terminated line with the same content would use, but the
+    // TAIL_ID offset keeps the two ids apart (normal ids stay < 2**30).
     const s = parts[last];
-    let id = tailMap.get(s);
+    let id = map.get(s);
     if (id === undefined) {
-      id = state.tail++;
-      tailMap.set(s, id);
+      id = state.next++;
+      map.set(s, id);
     }
     ids[last] = TAIL_ID + id;
   }
@@ -110,30 +124,92 @@ function editRuns(a0, b0, N, M) {
       // The insertion candidate of k is the deletion candidate of k + 2,
       // so one rolling read serves both: `carried` holds it.
       let carried = 0;
-      for (let k = -d, j = 0; k <= d; k += 2, j += 2) {
-        const dn = prev[j] | 0;
+      let k = -d, j = 0;
+      // Unrolled x2: one iteration handles diagonals k and k + 2. The
+      // carried chain is dn(k) -> up(k+2), carried = dn(k+2); the xs >= 0
+      // guard (instead of `continue`) is what makes this safe, since a
+      // dead diagonal leaves its v slot 0 without skipping its partner.
+      for (; k + 2 <= d; k += 4, j += 4) {
+        const dnA = prev[j] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
+        const upA = carried;
+        carried = dnA;
+        const delRawA = upA === 0 ? -1 : upA;
+        const insRawA = dnA === 0 ? -1 : dnA - 1;
+        let xsA;
+        if (delRawA >= insRawA) {
+          xsA = delRawA < 0 || delRawA > N
+            ? (insRawA < 0 || insRawA - k - 1 >= M ? -1 : insRawA)
+            : delRawA;
+        } else {
+          xsA = insRawA - k - 1 >= M
+            ? (delRawA < 0 || delRawA > N ? -1 : delRawA)
+            : insRawA;
+        }
+        if (xsA >= 0) {
+          let y = xsA - k;
+          while (a[xsA] === b[y]) {
+            xsA++;
+            y++;
+          }
+          v[j] = xsA + 1;
+        }
+        const dnB = prev[j + 2] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
+        const upB = carried;
+        carried = dnB;
+        const delRawB = upB === 0 ? -1 : upB;
+        const insRawB = dnB === 0 ? -1 : dnB - 1;
+        let xsB;
+        if (delRawB >= insRawB) {
+          xsB = delRawB < 0 || delRawB > N
+            ? (insRawB < 0 || insRawB - (k + 2) - 1 >= M ? -1 : insRawB)
+            : delRawB;
+        } else {
+          xsB = insRawB - (k + 2) - 1 >= M
+            ? (delRawB < 0 || delRawB > N ? -1 : delRawB)
+            : insRawB;
+        }
+        if (xsB >= 0) {
+          let y = xsB - (k + 2);
+          while (a[xsB] === b[y]) {
+            xsB++;
+            y++;
+          }
+          v[j + 2] = xsB + 1;
+        }
+      }
+      for (; k <= d; k += 2, j += 2) {
+        const dn = prev[j] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
         const up = carried;
         carried = dn;
-        // Deletion's post-move x is up itself (stored x + 1); insertion's
-        // is dn - 1. A candidate is -1 when it does not exist or would
-        // move past its text's end; deletion wins ties.
-        const delX = up > 0 && up <= N ? up : -1;
-        const insX = dn > 0 && dn - k - 2 < M ? dn - 1 : -1;
-        if (delX < 0 && insX < 0) continue;
-        let xs = delX >= insX ? delX : insX;
-        let y = xs - k;
-        while (a[xs] === b[y]) {
-          xs++;
-          y++;
+        const delRaw = up === 0 ? -1 : up;
+        const insRaw = dn === 0 ? -1 : dn - 1;
+        let xs;
+        if (delRaw >= insRaw) {
+          xs = delRaw < 0 || delRaw > N
+            ? (insRaw < 0 || insRaw - k - 1 >= M ? -1 : insRaw)
+            : delRaw;
+        } else {
+          xs = insRaw - k - 1 >= M
+            ? (delRaw < 0 || delRaw > N ? -1 : delRaw)
+            : insRaw;
         }
-        v[k + d] = xs + 1;
-        if (xs === N && k === targetK) {
-          D = d;
-          done = true;
-          break;
+        if (xs >= 0) {
+          let y = xs - k;
+          while (a[xs] === b[y]) {
+            xs++;
+            y++;
+          }
+          v[j] = xs + 1;
         }
       }
       trace.push(v);
+      // Only diagonal targetK at x == N can terminate; check it once per d
+      // instead of once per k. A fresh slot (0) or an unwritten slot never
+      // equals N + 1, so parity/edge misses are safe.
+      if (v[targetK + d] === N + 1) {
+        D = d;
+        done = true;
+      }
     }
     if (!done) throw new Error('makefun-diff: the search ended without reaching both ends');
   }
@@ -188,10 +264,9 @@ export function run(input) {
   const m = bParts.length - 1 + (bParts[bParts.length - 1] === '' ? 0 : 1);
   // Intern the lines of this case only: one Map, ids shared by both texts.
   const map = new Map();
-  const tailMap = new Map();
-  const state = { next: 0, tail: 0 };
-  const A = internParts(aParts, map, tailMap, state);
-  const B = internParts(bParts, map, tailMap, state);
+  const state = { next: 0 };
+  const A = internParts(aParts, map, state);
+  const B = internParts(bParts, map, state);
   // The common prefix, then the common suffix of what is left, on ids.
   let prefix = 0;
   while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
