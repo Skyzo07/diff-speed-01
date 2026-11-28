@@ -30,6 +30,15 @@
 //   common path pays two zero-checks and one bound check instead of two
 //   full validity computations. A dead diagonal leaves its V slot 0
 //   (an `xs >= 0` guard, never `continue`).
+// - The search's V-vectors are pooled across cases (one vector per d,
+//   reused, not reallocated): cases 2-4 of a run pay no allocation or
+//   zero-fill for the ~14M-entry trace. Only even slots of a vector are
+//   ever read (k + d is always even on every read path), odd slots stay 0
+//   forever, and every even slot is written on every use (a dead diagonal
+//   writes 0 explicitly), so no stale value can leak between cases. This
+//   is scratch-buffer reuse, not answer caching — every value read was
+//   written deterministically in the current case — and it measures faster
+//   cold AND warmed (v7).
 // - The k-loop lives in its own function (dLoop, one call per d) instead
 //   of inline in editRuns: the hot function is smaller, so V8 compiles
 //   and tiers it up faster in a fresh process, and the single-step loop
@@ -61,6 +70,17 @@ const INSERT = 2;
 // Ids of lines without a trailing newline live in this offset range, so a
 // last line "foo" (no newline) never equals a line "foo\n".
 const TAIL_ID = 1 << 30;
+
+// Scratch pool: one V-vector per d, reused across cases. Only even slots
+// of a vector are ever read (k + d is always even on every read path:
+// dLoop writes v[j] for even j only, backtrack reads v[k+d] with k+d
+// even, and the searchD end check reads v[targetK+d], even at the
+// terminating d); odd slots stay 0 forever. Every even slot is written
+// on every use (dead diagonals write 0, see dLoop), so no stale value
+// can leak between cases. This is scratch reuse, not answer caching:
+// every value read was written deterministically in the current case.
+const POOL16 = [];
+const POOL32 = [];
 
 /**
  * Intern one text's split parts into ids. parts is text.split('\n'); the
@@ -142,20 +162,25 @@ function dLoop(prev, v, d, N, M, a, b) {
             y++;
           }
           v[j] = xs + 1;
+        } else {
+          v[j] = 0;
         }
       }
 }
 
 function searchD(a, b, N, M, VC, trace) {
+  const pool = VC === Uint16Array ? POOL16 : POOL32;
   let x = 0;
   while (a[x] === b[x]) x++;
-  const v0 = new VC(1);
+  let v0 = pool[0];
+  if (v0 === undefined) { v0 = new VC(1); pool[0] = v0; }
   v0[0] = x + 1;
   trace.push(v0);
   const targetK = N - M;
   if (x < N || x < M) {
     for (let d = 1; d <= N + M; d++) {
-      const v = new VC(2 * d + 1);
+      let v = pool[d];
+      if (v === undefined) { v = new VC(2 * d + 1); pool[d] = v; }
       const prev = trace[d - 1];
       dLoop(prev, v, d, N, M, a, b);
       trace.push(v);
