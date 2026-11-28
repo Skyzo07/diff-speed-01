@@ -56,8 +56,12 @@
 //   measures slower once fully warmed (the graded run is a fresh process).
 //   Splitting further (a per-case computeRuns wrapper, per-k snake/pick
 //   helpers) measured no better cold and is not used.
-// - Prefix/suffix trimming runs on the ids; the patch is rendered from the
-//   recovered runs as an array of pieces joined once.
+// - The patch is rendered from the recovered runs by string
+//   concatenation (`out += ...`) instead of collecting pieces in an
+//   array and joining once: the array's growth reallocations and the
+//   extra join pass cost more than the rope appends in a fresh process
+//   (v8; the warmed comparison is a tie). Prefix/suffix trimming runs
+//   on the ids.
 
 const FORMAT = 'makefun-diff/1';
 const CONTEXT = 3;
@@ -252,7 +256,7 @@ function renderPatch(aParts, bParts, n, m, changes, hunks, deleted, inserted) {
   // one and followed by "%". Every other line keeps its own "\n".
   const aTail = aParts.length - 1;
   const bTail = bParts.length - 1;
-  const out = [`${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  let out = `${FORMAT} old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`;
   for (let hi = 0; hi < hunks.length; hi++) {
     const h = hunks[hi];
     const fci = h[0];
@@ -268,7 +272,7 @@ function renderPatch(aParts, bParts, n, m, changes, hunks, deleted, inserted) {
     const after = Math.min(CONTEXT, n - (lastO + lastDels));
     const oldEnd = lastO + lastDels + after;
     const newEnd = lastP + lastIns + after;
-    out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
+    out += `@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`;
     let at = oldStart;
     for (let ci = fci; ci <= lci; ci += 4) {
       const co = changes[ci];
@@ -276,27 +280,27 @@ function renderPatch(aParts, bParts, n, m, changes, hunks, deleted, inserted) {
       const cd = changes[ci + 2];
       const cn = changes[ci + 3];
       for (; at < co; at++) {
-        if (at === aTail) out.push('=', aParts[at], '\n%\n');
-        else out.push('=', aParts[at], '\n');
+        if (at === aTail) out += '=' + aParts[at] + '\n%\n';
+        else out += '=' + aParts[at] + '\n';
       }
       for (let i = 0; i < cd; i++) {
         const idx = co + i;
-        if (idx === aTail) out.push('-', aParts[idx], '\n%\n');
-        else out.push('-', aParts[idx], '\n');
+        if (idx === aTail) out += '-' + aParts[idx] + '\n%\n';
+        else out += '-' + aParts[idx] + '\n';
       }
       for (let i = 0; i < cn; i++) {
         const idx = cp + i;
-        if (idx === bTail) out.push('+', bParts[idx], '\n%\n');
-        else out.push('+', bParts[idx], '\n');
+        if (idx === bTail) out += '+' + bParts[idx] + '\n%\n';
+        else out += '+' + bParts[idx] + '\n';
       }
       at = co + cd;
     }
     for (; at < oldEnd; at++) {
-      if (at === aTail) out.push('=', aParts[at], '\n%\n');
-      else out.push('=', aParts[at], '\n');
+      if (at === aTail) out += '=' + aParts[at] + '\n%\n';
+      else out += '=' + aParts[at] + '\n';
     }
   }
-  return out.join('');
+  return out;
 }
 
 function buildChanges(runs) {
