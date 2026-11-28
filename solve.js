@@ -29,11 +29,16 @@
 //   one moved past its text's end; end-bound failures are rare, so the
 //   common path pays two zero-checks and one bound check instead of two
 //   full validity computations. A dead diagonal leaves its V slot 0
-//   (an `xs >= 0` guard, never `continue`, so the k-loop can be unrolled).
-// - The k-loop is unrolled x2 (one iteration handles diagonals k and
-//   k + 2, the `carried` chain threading dn(k) into up(k+2)), and the
+//   (an `xs >= 0` guard, never `continue`).
+// - The k-loop lives in its own function (dLoop, one call per d) instead
+//   of inline in editRuns: the hot function is smaller, so V8 compiles
+//   and tiers it up faster in a fresh process, and the single-step loop
+//   (no unrolling) keeps that function small — measured faster cold than
+//   the unrolled x2 form, whose warmed win evaporated fresh. The
 //   termination check runs once per d (only diagonal targetK at x == N can
-//   end the search) instead of once per k.
+//   end the search) instead of once per k. The insertion candidate is
+//   `dn - 1`, which is already -1 when dn is 0 (no path), so no ternary
+//   is needed there.
 // - Prefix/suffix trimming runs on the ids; the patch is rendered from the
 //   recovered runs as an array of pieces joined once.
 
@@ -95,6 +100,44 @@ function internParts(parts, map, state) {
  * V-vector of each d is kept so the script is recovered by one backtrack
  * at the end.
  */
+
+/**
+ * One d-step of the forward search: fills v (the V-vector for this d)
+ * from prev (the V-vector for d - 1). Kept in its own function, called
+ * once per d, so the hot loop compiles and tiers up faster in a fresh
+ * process than it did inline in editRuns. The `carried` chain is the
+ * insertion candidate of k re-used as the deletion candidate of k + 2.
+ */
+function dLoop(prev, v, d, N, M, a, b) {
+      let carried = 0;
+      let k = -d, j = 0;
+      for (; k <= d; k += 2, j += 2) {
+        const dn = prev[j] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
+        const up = carried;
+        carried = dn;
+        const delRaw = up === 0 ? -1 : up;
+        const insRaw = dn - 1;
+        let xs;
+        if (delRaw >= insRaw) {
+          xs = delRaw < 0 || delRaw > N
+            ? (insRaw < 0 || insRaw - k - 1 >= M ? -1 : insRaw)
+            : delRaw;
+        } else {
+          xs = insRaw - k - 1 >= M
+            ? (delRaw < 0 || delRaw > N ? -1 : delRaw)
+            : insRaw;
+        }
+        if (xs >= 0) {
+          let y = xs - k;
+          while (a[xs] === b[y]) {
+            xs++;
+            y++;
+          }
+          v[j] = xs + 1;
+        }
+      }
+}
+
 function editRuns(a0, b0, N, M) {
   if (N === 0 && M === 0) return [];
   // Padded copies: a[N] = -1 and b[M] = -2 match nothing, so the snake loop
@@ -123,85 +166,7 @@ function editRuns(a0, b0, N, M) {
       const prev = trace[d - 1];
       // The insertion candidate of k is the deletion candidate of k + 2,
       // so one rolling read serves both: `carried` holds it.
-      let carried = 0;
-      let k = -d, j = 0;
-      // Unrolled x2: one iteration handles diagonals k and k + 2. The
-      // carried chain is dn(k) -> up(k+2), carried = dn(k+2); the xs >= 0
-      // guard (instead of `continue`) is what makes this safe, since a
-      // dead diagonal leaves its v slot 0 without skipping its partner.
-      for (; k + 2 <= d; k += 4, j += 4) {
-        const dnA = prev[j] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
-        const upA = carried;
-        carried = dnA;
-        const delRawA = upA === 0 ? -1 : upA;
-        const insRawA = dnA === 0 ? -1 : dnA - 1;
-        let xsA;
-        if (delRawA >= insRawA) {
-          xsA = delRawA < 0 || delRawA > N
-            ? (insRawA < 0 || insRawA - k - 1 >= M ? -1 : insRawA)
-            : delRawA;
-        } else {
-          xsA = insRawA - k - 1 >= M
-            ? (delRawA < 0 || delRawA > N ? -1 : delRawA)
-            : insRawA;
-        }
-        if (xsA >= 0) {
-          let y = xsA - k;
-          while (a[xsA] === b[y]) {
-            xsA++;
-            y++;
-          }
-          v[j] = xsA + 1;
-        }
-        const dnB = prev[j + 2] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
-        const upB = carried;
-        carried = dnB;
-        const delRawB = upB === 0 ? -1 : upB;
-        const insRawB = dnB === 0 ? -1 : dnB - 1;
-        let xsB;
-        if (delRawB >= insRawB) {
-          xsB = delRawB < 0 || delRawB > N
-            ? (insRawB < 0 || insRawB - (k + 2) - 1 >= M ? -1 : insRawB)
-            : delRawB;
-        } else {
-          xsB = insRawB - (k + 2) - 1 >= M
-            ? (delRawB < 0 || delRawB > N ? -1 : delRawB)
-            : insRawB;
-        }
-        if (xsB >= 0) {
-          let y = xsB - (k + 2);
-          while (a[xsB] === b[y]) {
-            xsB++;
-            y++;
-          }
-          v[j + 2] = xsB + 1;
-        }
-      }
-      for (; k <= d; k += 2, j += 2) {
-        const dn = prev[j] | 0; // |0: out-of-bounds read at k=d (no k+1 in prev) -> 0 = no path
-        const up = carried;
-        carried = dn;
-        const delRaw = up === 0 ? -1 : up;
-        const insRaw = dn === 0 ? -1 : dn - 1;
-        let xs;
-        if (delRaw >= insRaw) {
-          xs = delRaw < 0 || delRaw > N
-            ? (insRaw < 0 || insRaw - k - 1 >= M ? -1 : insRaw)
-            : delRaw;
-        } else {
-          xs = insRaw - k - 1 >= M
-            ? (delRaw < 0 || delRaw > N ? -1 : delRaw)
-            : insRaw;
-        }
-        if (xs >= 0) {
-          let y = xs - k;
-          while (a[xs] === b[y]) {
-            xs++;
-            y++;
-          }
-          v[j] = xs + 1;
-        }
-      }
+      dLoop(prev, v, d, N, M, a, b);
       trace.push(v);
       // Only diagonal targetK at x == N can terminate; check it once per d
       // instead of once per k. A fresh slot (0) or an unwritten slot never
